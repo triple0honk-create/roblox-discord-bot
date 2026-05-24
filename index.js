@@ -227,13 +227,67 @@ async function checkUser() {
   lastStatus = currentStatus;
 }
 
+async function getRobloxUserIdFromUsername(username) {
+  const headers = {
+    "Content-Type": "application/json",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    ...(ROBLOX_COOKIE ? { "Cookie": `.ROBLOSECURITY=${ROBLOX_COOKIE}` } : {})
+  };
+
+  // Attempt 1: RoProxy
+  try {
+    console.debug(`[getRobloxUserIdFromUsername] Attempting RoProxy for username`, username);
+    const res = await axios.post(
+      "https://api.roProxy.xyz/users/v1/usernames/users",
+      { usernames: [username], excludeBannedUsers: false },
+      { headers }
+    );
+    const user = res.data.data?.[0];
+    if (user) {
+      console.log(`[getRobloxUserIdFromUsername] Resolved "${username}" → ${user.id} via RoProxy`);
+      return { id: user.id, name: user.name };
+    }
+  } catch (err) {
+    console.warn(`[getRobloxUserIdFromUsername] RoProxy failed — ${err.message} — falling back to Roblox API`);
+  }
+
+  // Attempt 2: Official Roblox API
+  try {
+    console.debug(`[getRobloxUserIdFromUsername] Attempting official Roblox API for username`, username);
+    const res = await axios.post(
+      "https://users.roblox.com/v1/usernames/users",
+      { usernames: [username], excludeBannedUsers: false },
+      { headers }
+    );
+    const user = res.data.data?.[0];
+    if (user) {
+      console.log(`[getRobloxUserIdFromUsername] Resolved "${username}" → ${user.id} via Roblox API`);
+      return { id: user.id, name: user.name };
+    }
+  } catch (err) {
+    console.error(`[getRobloxUserIdFromUsername] Roblox API fallback also failed — ${err.message}`);
+  }
+
+  return null;
+}
+
 const statusCommand = new SlashCommandBuilder()
   .setName("status")
   .setDescription("Check the current Roblox presence of the watched user");
 
+const statusUserCommand = new SlashCommandBuilder()
+  .setName("statususer")
+  .setDescription("Check the current Roblox presence of any user by username")
+  .addStringOption((option) =>
+    option
+      .setName("username")
+      .setDescription("The Roblox username to look up")
+      .setRequired(true)
+  );
+
 const lastplayedCommand = new SlashCommandBuilder()
   .setName("lastplayed")
-  .setDescription("Check the last location the watched user played");
+  .setDescription("Check what game the watched user is currently in (or last played)");
 
 const lastloginCommand = new SlashCommandBuilder()
   .setName("lastlogin")
@@ -245,9 +299,9 @@ async function registerCommands(guildId) {
   try {
     await rest.put(
       Routes.applicationGuildCommands(client.user.id, guildId),
-      { body: [statusCommand.toJSON(), lastloginCommand.toJSON(), lastplayedCommand.toJSON()] }
+      { body: [statusCommand.toJSON(), statusUserCommand.toJSON(), lastloginCommand.toJSON(), lastplayedCommand.toJSON()] }
     );
-    console.log(`Registered /status, /lastlogin, and /lastplayed in guild ${guildId}`);
+    console.log(`Registered /status, /statususer, /lastlogin, and /lastplayed in guild ${guildId}`);
   } catch (err) {
     console.error("Failed to register slash commands:", err);
   }
@@ -282,15 +336,69 @@ client.on("interactionCreate", async (interaction) => {
     await interaction.editReply(reply);
   }
 
-  if (interaction.commandName === "lastlogin") {
+  if (interaction.commandName === "statususer") {
     await interaction.deferReply();
 
-    if (!lastOfflineTime) {
-      await interaction.editReply("No offline data recorded yet.");
+    const username = interaction.options.getString("username");
+
+    const resolved = await getRobloxUserIdFromUsername(username);
+    if (!resolved) {
+      await interaction.editReply(`Could not find a Roblox user with the username \`${username}\`.`);
       return;
     }
 
-    const timeAgo = Date.now() - lastOfflineTime;
+    const presence = await getRobloxPresence(resolved.id);
+    if (!presence) {
+      await interaction.editReply(`Found user **${resolved.name}** but could not fetch their presence right now.`);
+      return;
+    }
+
+    let reply;
+    const type = presence.userPresenceType;
+
+    if (type === 0) {
+      reply = `**${resolved.name}** is offline.`;
+    } else if (type === 1) {
+      reply = `**${resolved.name}** is online (on the Roblox website).`;
+    } else if (type === 2) {
+      const gameName = presence.lastLocation || "Unknown Game";
+      reply = `**${resolved.name}** is in-game: **${gameName}**.`;
+    } else if (type === 3) {
+      reply = `**${resolved.name}** is in Roblox Studio.`;
+    } else {
+      reply = `**${resolved.name}** has an unknown presence status.`;
+    }
+
+    await interaction.editReply(reply);
+  }
+
+  if (interaction.commandName === "lastlogin") {
+    await interaction.deferReply();
+
+    const presence = await getRobloxPresence(ROBLOX_USER_ID);
+    if (!presence) {
+      await interaction.editReply("Could not fetch Roblox presence right now.");
+      return;
+    }
+
+    if (presence.userPresenceType !== 0) {
+      await interaction.editReply("Currently online.");
+      return;
+    }
+
+    // lastOnline is an ISO 8601 timestamp of when the user last went offline
+    if (!presence.lastOnline) {
+      await interaction.editReply("No last login data available.");
+      return;
+    }
+
+    const lastOnlineMs = new Date(presence.lastOnline).getTime();
+    if (isNaN(lastOnlineMs)) {
+      await interaction.editReply("Could not parse last login time.");
+      return;
+    }
+
+    const timeAgo = Date.now() - lastOnlineMs;
     const formatted = formatDuration(timeAgo);
     await interaction.editReply(`Last login: ${formatted} ago`);
   }
@@ -298,12 +406,25 @@ client.on("interactionCreate", async (interaction) => {
   if (interaction.commandName === "lastplayed") {
     await interaction.deferReply();
 
-    if (!lastGameLocation) {
-      await interaction.editReply("No game location recorded yet.");
+    const presence = await getRobloxPresence(ROBLOX_USER_ID);
+    if (!presence) {
+      await interaction.editReply("Could not fetch Roblox presence right now.");
       return;
     }
 
-    await interaction.editReply(`Last played: ${lastGameLocation}`);
+    if (presence.userPresenceType === 2) {
+      const gameName = presence.lastLocation || "Unknown Game";
+      await interaction.editReply(`Currently in-game: **${gameName}**.`);
+      return;
+    }
+
+    const gameName = presence.lastLocation;
+    if (!gameName) {
+      await interaction.editReply("Not currently in a game.");
+      return;
+    }
+
+    await interaction.editReply(`Not currently in a game. Last played: **${gameName}**.`);
   }
 });
 

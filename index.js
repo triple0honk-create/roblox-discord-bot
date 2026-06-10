@@ -17,7 +17,7 @@ const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const CHANNEL_ID = process.env.DISCORD_CHANNEL_ID;
 const DISCORD_USER_ID = process.env.DISCORD_USER_ID;
 const ROBLOX_COOKIE = process.env.ROBLOX_COOKIE;
-const ROBLOX_USER_ID = 769284458;
+let ROBLOX_USER_ID = process.env.ROBLOX_USER_ID ? parseInt(process.env.ROBLOX_USER_ID, 10) : 769284458;
 const PING_ROLE_NAME = "Joh pingger";
 
 function getCheckInterval() {
@@ -293,15 +293,25 @@ const lastloginCommand = new SlashCommandBuilder()
   .setName("lastlogin")
   .setDescription("Check when the watched user last logged in");
 
+const setuserCommand = new SlashCommandBuilder()
+  .setName("setuser")
+  .setDescription("Change which Roblox user the bot monitors (owner only)")
+  .addStringOption((option) =>
+    option
+      .setName("username")
+      .setDescription("The Roblox username to start tracking")
+      .setRequired(true)
+  );
+
 async function registerCommands(guildId) {
   const rest = new REST({ version: "10" }).setToken(DISCORD_TOKEN);
 
   try {
     await rest.put(
       Routes.applicationGuildCommands(client.user.id, guildId),
-      { body: [statusCommand.toJSON(), statusUserCommand.toJSON(), lastloginCommand.toJSON(), lastplayedCommand.toJSON()] }
+      { body: [statusCommand.toJSON(), statusUserCommand.toJSON(), lastloginCommand.toJSON(), lastplayedCommand.toJSON(), setuserCommand.toJSON()] }
     );
-    console.log(`Registered /status, /statususer, /lastlogin, and /lastplayed in guild ${guildId}`);
+    console.log(`Registered /status, /statususer, /lastlogin, /lastplayed, and /setuser in guild ${guildId}`);
   } catch (err) {
     console.error("Failed to register slash commands:", err);
   }
@@ -425,6 +435,56 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     await interaction.editReply(`Not currently in a game. Last played: **${gameName}**.`);
+  }
+
+  if (interaction.commandName === "setuser") {
+    // Owner-only guard
+    if (interaction.user.id !== DISCORD_USER_ID) {
+      await interaction.reply({
+        content: "You don't have permission to use this command.",
+        flags: MessageFlags.Ephemeral
+      });
+      return;
+    }
+
+    await interaction.deferReply();
+
+    const username = interaction.options.getString("username");
+
+    const resolved = await getRobloxUserIdFromUsername(username);
+    if (!resolved) {
+      await interaction.editReply(`Could not find a Roblox user with the username \`${username}\`. No changes made.`);
+      return;
+    }
+
+    // Update the tracked user
+    ROBLOX_USER_ID = resolved.id;
+
+    // Reset all state tracking variables
+    lastStatus = null;
+    inGameSince = null;
+    lastSessionDurationMs = null;
+    lastSessionLocation = null;
+    lastGameLocation = null;
+    lastOfflineTime = null;
+
+    console.log(`[setuser] Switched tracked user to "${resolved.name}" (${resolved.id})`);
+
+    // Fetch initial presence for the new user
+    const presence = await getRobloxPresence(ROBLOX_USER_ID);
+    if (presence) {
+      lastStatus = presence.userPresenceType;
+      if (lastStatus === 2) {
+        inGameSince = Date.now();
+        lastSessionLocation = presence.lastLocation || null;
+        lastGameLocation = presence.lastLocation || null;
+      }
+      const currentLabel = PRESENCE_LABELS[presence.userPresenceType] || "Unknown";
+      console.log(`[setuser] Initial presence for "${resolved.name}": ${currentLabel}`);
+      await interaction.editReply(`Now tracking **${resolved.name}** (ID: \`${resolved.id}\`) — currently **${currentLabel}**.`);
+    } else {
+      await interaction.editReply(`Now tracking **${resolved.name}** (ID: \`${resolved.id}\`) — could not fetch initial presence.`);
+    }
   }
 });
 

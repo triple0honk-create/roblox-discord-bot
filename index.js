@@ -5,6 +5,7 @@ const {
   REST,
   Routes,
   SlashCommandBuilder,
+  EmbedBuilder,
   MessageFlags
 } = require("discord.js");
 const axios = require("axios");
@@ -319,15 +320,19 @@ const setuserCommand = new SlashCommandBuilder()
       .setRequired(true)
   );
 
+const trackedusersCommand = new SlashCommandBuilder()
+  .setName("trackedusers")
+  .setDescription("List all Roblox users currently being tracked by the bot");
+
 async function registerCommands(guildId) {
   const rest = new REST({ version: "10" }).setToken(DISCORD_TOKEN);
 
   try {
     await rest.put(
       Routes.applicationGuildCommands(client.user.id, guildId),
-      { body: [statusCommand.toJSON(), adduserCommand.toJSON(), statusUserCommand.toJSON(), lastloginCommand.toJSON(), lastplayedCommand.toJSON(), setuserCommand.toJSON()] }
+      { body: [statusCommand.toJSON(), adduserCommand.toJSON(), statusUserCommand.toJSON(), lastloginCommand.toJSON(), lastplayedCommand.toJSON(), setuserCommand.toJSON(), trackedusersCommand.toJSON()] }
     );
-    console.log(`Registered /status, /adduser, /statususer, /lastlogin, /lastplayed, and /setuser in guild ${guildId}`);
+    console.log(`Registered /status, /adduser, /statususer, /lastlogin, /lastplayed, /setuser, and /trackedusers in guild ${guildId}`);
   } catch (err) {
     console.error("Failed to register slash commands:", err);
   }
@@ -560,6 +565,46 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     await interaction.editReply(`Not currently in a game. Last played: **${gameName}**.`);
+  }
+
+  if (interaction.commandName === "trackedusers") {
+    await interaction.deferReply();
+
+    if (trackedUsers.size === 0) {
+      await interaction.editReply("No users are currently being tracked.");
+      return;
+    }
+
+    const presenceEmoji = {
+      0: "⚫",
+      1: "🟢",
+      2: "🎮",
+      3: "🛠️"
+    };
+
+    const presenceLabel = {
+      0: "Offline",
+      1: "Online (website)",
+      2: "In Game",
+      3: "In Studio"
+    };
+
+    const lines = [];
+    for (const [userId, state] of trackedUsers) {
+      const statusType = state.lastStatus;
+      const emoji = presenceEmoji[statusType] ?? "❓";
+      const label = presenceLabel[statusType] ?? "Unknown";
+      lines.push(`${emoji} **${state.name}** — \`${userId}\` — ${label}`);
+    }
+
+    const embed = new EmbedBuilder()
+      .setTitle("Tracked Roblox Users")
+      .setDescription(lines.join("\n"))
+      .setColor(0x5865f2)
+      .setFooter({ text: `${trackedUsers.size} user${trackedUsers.size === 1 ? "" : "s"} tracked` })
+      .setTimestamp();
+
+    await interaction.editReply({ embeds: [embed] });
   }
 
   if (interaction.commandName === "setuser") {

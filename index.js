@@ -17,8 +17,12 @@ const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const CHANNEL_ID = process.env.DISCORD_CHANNEL_ID;
 const DISCORD_USER_ID = process.env.DISCORD_USER_ID;
 const ROBLOX_COOKIE = process.env.ROBLOX_COOKIE;
-let ROBLOX_USER_ID = process.env.ROBLOX_USER_ID ? parseInt(process.env.ROBLOX_USER_ID, 10) : 769284458;
+const PRIMARY_ROBLOX_USER_ID = process.env.ROBLOX_USER_ID ? parseInt(process.env.ROBLOX_USER_ID, 10) : 769284458;
 const PING_ROLE_NAME = "Joh pingger";
+
+// Map of userId (number) → per-user tracking state
+// { id, name, lastStatus, inGameSince, lastSessionDurationMs, lastSessionLocation, lastGameLocation, lastOfflineTime }
+const trackedUsers = new Map();
 
 function getCheckInterval() {
   const now = new Date();
@@ -32,25 +36,24 @@ function getCheckInterval() {
   return 10000;
 }
 
-const ROBLOX_NAMES = {
-  769284458: "JOHAAAA"
-};
-
-function getRobloxName(userId) {
-  return ROBLOX_NAMES[userId] || `user \`${userId}\``;
-}
-
 // Roblox presence types:
 // 0 = Offline
 // 1 = Online
 // 2 = In Game
 // 3 = In Studio
-let lastStatus = null;
-let inGameSince = null;
-let lastSessionDurationMs = null;
-let lastSessionLocation = null;
-let lastGameLocation = null;
-let lastOfflineTime = null;
+
+function createUserState(id, name) {
+  return {
+    id,
+    name,
+    lastStatus: null,
+    inGameSince: null,
+    lastSessionDurationMs: null,
+    lastSessionLocation: null,
+    lastGameLocation: null,
+    lastOfflineTime: null
+  };
+}
 
 const PRESENCE_LABELS = {
   0: "Offline",
@@ -152,79 +155,76 @@ async function checkUser() {
   const channel = await client.channels.fetch(CHANNEL_ID);
   if (!channel) return;
 
-  const presence = await getRobloxPresence(ROBLOX_USER_ID);
-  if (!presence) return;
-
-  console.debug("[checkUser] Full presence object being processed:", JSON.stringify(presence, null, 2));
-
-  const currentStatus = presence.userPresenceType;
-  const currentlyOnline = isOnline(currentStatus);
-  const wasOnline = lastStatus !== null ? isOnline(lastStatus) : null;
-
-  console.log(`[${new Date().toLocaleTimeString()}] Presence: ${currentStatus}`);
-
-  const wentOnline = wasOnline === false && currentlyOnline === true;
-  const wentOffline = wasOnline === true && currentlyOnline === false;
-
-  if (wentOffline) {
-    lastOfflineTime = Date.now();
+  const role = channel.guild ? await findPingRole(channel.guild) : null;
+  if (!role) {
+    console.warn(`Role "${PING_ROLE_NAME}" not found, falling back to user mention`);
   }
-  const enteredGame = lastStatus !== 2 && currentStatus === 2;
-  const leftGame = lastStatus === 2 && currentStatus !== 2;
+  const mention = role ? `<@&${role.id}>` : `<@${DISCORD_USER_ID}>`;
+  const allowedMentions = {
+    users: role ? [] : [DISCORD_USER_ID],
+    roles: role ? [role.id] : []
+  };
 
-  if (enteredGame) {
-    inGameSince = Date.now();
-    lastSessionLocation = presence.lastLocation || null;
-    lastGameLocation = presence.lastLocation || null;
-  }
+  for (const [userId, state] of trackedUsers) {
+    const presence = await getRobloxPresence(userId);
+    if (!presence) continue;
 
-  let endedSessionDurationMs = null;
-  let endedSessionLocation = null;
-  if (leftGame && inGameSince) {
-    endedSessionDurationMs = Date.now() - inGameSince;
-    endedSessionLocation = lastSessionLocation;
-    lastSessionDurationMs = endedSessionDurationMs;
-    inGameSince = null;
-  }
+    console.debug(`[checkUser] Full presence object for "${state.name}" (${userId}):`, JSON.stringify(presence, null, 2));
 
-  const websiteOnline = lastStatus === 0 && currentStatus === 1;
+    const currentStatus = presence.userPresenceType;
+    const currentlyOnline = isOnline(currentStatus);
+    const wasOnline = state.lastStatus !== null ? isOnline(state.lastStatus) : null;
 
-  if (websiteOnline || enteredGame || leftGame) {
-    const role = channel.guild ? await findPingRole(channel.guild) : null;
-    const mention = role ? `<@&${role.id}>` : `<@${DISCORD_USER_ID}>`;
+    console.log(`[${new Date().toLocaleTimeString()}] "${state.name}" Presence: ${currentStatus}`);
 
-    if (!role) {
-      console.warn(`Role "${PING_ROLE_NAME}" not found, falling back to user mention`);
+    const wentOffline = wasOnline === true && currentlyOnline === false;
+
+    if (wentOffline) {
+      state.lastOfflineTime = Date.now();
     }
 
-    const allowedMentions = {
-      users: role ? [] : [DISCORD_USER_ID],
-      roles: role ? [role.id] : []
-    };
-
-    if (websiteOnline) {
-      await channel.send({
-        content: `${mention} JAHH ON WEBSITE.`,
-        allowedMentions
-      });
-    }
+    const enteredGame = state.lastStatus !== 2 && currentStatus === 2;
+    const leftGame = state.lastStatus === 2 && currentStatus !== 2;
 
     if (enteredGame) {
-      await channel.send({
-        content: `${mention} JAHHH PLAYING ${presence.lastLocation}.`,
-        allowedMentions
-      });
+      state.inGameSince = Date.now();
+      state.lastSessionLocation = presence.lastLocation || null;
+      state.lastGameLocation = presence.lastLocation || null;
     }
 
-    if (leftGame) {
-      await channel.send({
-        content: `${mention} jah left the game. :(`,
-        allowedMentions
-      });
+    if (leftGame && state.inGameSince) {
+      state.lastSessionDurationMs = Date.now() - state.inGameSince;
+      state.lastSessionLocation = state.lastSessionLocation;
+      state.inGameSince = null;
     }
+
+    const websiteOnline = state.lastStatus === 0 && currentStatus === 1;
+
+    if (websiteOnline || enteredGame || leftGame) {
+      if (websiteOnline) {
+        await channel.send({
+          content: `${mention} **${state.name}** ON WEBSITE.`,
+          allowedMentions
+        });
+      }
+
+      if (enteredGame) {
+        await channel.send({
+          content: `${mention} **${state.name}** PLAYING ${presence.lastLocation}.`,
+          allowedMentions
+        });
+      }
+
+      if (leftGame) {
+        await channel.send({
+          content: `${mention} **${state.name}** left the game. :(`,
+          allowedMentions
+        });
+      }
+    }
+
+    state.lastStatus = currentStatus;
   }
-
-  lastStatus = currentStatus;
 }
 
 async function getRobloxUserIdFromUsername(username) {
@@ -273,7 +273,23 @@ async function getRobloxUserIdFromUsername(username) {
 
 const statusCommand = new SlashCommandBuilder()
   .setName("status")
-  .setDescription("Check the current Roblox presence of the watched user");
+  .setDescription("Check the current Roblox presence of a tracked user")
+  .addStringOption((option) =>
+    option
+      .setName("username")
+      .setDescription("Roblox username to check (defaults to primary tracked user)")
+      .setRequired(false)
+  );
+
+const adduserCommand = new SlashCommandBuilder()
+  .setName("adduser")
+  .setDescription("Add a Roblox user to the tracking list (owner or Joh pingger role only)")
+  .addStringOption((option) =>
+    option
+      .setName("username")
+      .setDescription("The Roblox username to start tracking")
+      .setRequired(true)
+  );
 
 const statusUserCommand = new SlashCommandBuilder()
   .setName("statususer")
@@ -309,9 +325,9 @@ async function registerCommands(guildId) {
   try {
     await rest.put(
       Routes.applicationGuildCommands(client.user.id, guildId),
-      { body: [statusCommand.toJSON(), statusUserCommand.toJSON(), lastloginCommand.toJSON(), lastplayedCommand.toJSON(), setuserCommand.toJSON()] }
+      { body: [statusCommand.toJSON(), adduserCommand.toJSON(), statusUserCommand.toJSON(), lastloginCommand.toJSON(), lastplayedCommand.toJSON(), setuserCommand.toJSON()] }
     );
-    console.log(`Registered /status, /statususer, /lastlogin, /lastplayed, and /setuser in guild ${guildId}`);
+    console.log(`Registered /status, /adduser, /statususer, /lastlogin, /lastplayed, and /setuser in guild ${guildId}`);
   } catch (err) {
     console.error("Failed to register slash commands:", err);
   }
@@ -323,24 +339,74 @@ client.on("interactionCreate", async (interaction) => {
   if (interaction.commandName === "status") {
     await interaction.deferReply();
 
-    const presence = await getRobloxPresence(ROBLOX_USER_ID);
+    const usernameOpt = interaction.options.getString("username");
+
+    let targetState = null;
+    let targetId = null;
+
+    if (usernameOpt) {
+      // Look up by username among tracked users first, then fall back to API lookup
+      const lowerOpt = usernameOpt.toLowerCase();
+      for (const [uid, state] of trackedUsers) {
+        if (state.name.toLowerCase() === lowerOpt) {
+          targetState = state;
+          targetId = uid;
+          break;
+        }
+      }
+      if (!targetState) {
+        // Not in tracked list — resolve via API and show live status
+        const resolved = await getRobloxUserIdFromUsername(usernameOpt);
+        if (!resolved) {
+          await interaction.editReply(`Could not find a Roblox user with the username \`${usernameOpt}\`.`);
+          return;
+        }
+        const presence = await getRobloxPresence(resolved.id);
+        if (!presence) {
+          await interaction.editReply(`Found user **${resolved.name}** but could not fetch their presence right now.`);
+          return;
+        }
+        const type = presence.userPresenceType;
+        let reply;
+        if (type === 0) reply = `**${resolved.name}** is offline.`;
+        else if (type === 1) reply = `**${resolved.name}** is online (on the Roblox website).`;
+        else if (type === 2) reply = `**${resolved.name}** is in-game: **${presence.lastLocation || "Unknown Game"}**.`;
+        else if (type === 3) reply = `**${resolved.name}** is in Roblox Studio.`;
+        else reply = `**${resolved.name}** has an unknown presence status.`;
+        await interaction.editReply(reply);
+        return;
+      }
+    } else {
+      // Default to primary tracked user (first entry in the map)
+      const first = trackedUsers.values().next().value;
+      if (!first) {
+        await interaction.editReply("No users are currently being tracked.");
+        return;
+      }
+      targetState = first;
+      targetId = first.id;
+    }
+
+    const presence = await getRobloxPresence(targetId);
     if (!presence) {
       await interaction.editReply("Could not fetch Roblox presence right now.");
       return;
     }
 
     let reply;
+    const name = targetState.name;
 
     if (presence.userPresenceType === 0) {
-      // Offline
-      reply = "jah dead. gone. i sad.";
+      reply = `**${name}** is offline.`;
     } else if (presence.userPresenceType === 2) {
-      // In a game - prefer live lastLocation from API, fall back to tracked lastGameLocation
-      const gameName = presence.lastLocation || lastGameLocation || "Unknown Game";
-      reply = `JAHH PLAYING ${gameName}.`;
+      const gameName = presence.lastLocation || targetState.lastGameLocation || "Unknown Game";
+      reply = `**${name}** is in-game: **${gameName}**.`;
+    } else if (presence.userPresenceType === 1) {
+      reply = `**${name}** is online (on the Roblox website).`;
+    } else if (presence.userPresenceType === 3) {
+      reply = `**${name}** is in Roblox Studio.`;
     } else {
-      // Online but not in game
-      reply = "Jah picking game. or afk pooning. patience.";
+      reply = `**${name}** has an unknown presence status.`;
     }
 
     await interaction.editReply(reply);
@@ -382,10 +448,65 @@ client.on("interactionCreate", async (interaction) => {
     await interaction.editReply(reply);
   }
 
+  if (interaction.commandName === "adduser") {
+    // Allow DISCORD_USER_ID or members with the "Joh pingger" role
+    const isOwner = interaction.user.id === DISCORD_USER_ID;
+    const pingRole = interaction.guild ? await findPingRole(interaction.guild) : null;
+    const hasPingRole = pingRole ? interaction.member?.roles?.cache?.has(pingRole.id) : false;
+
+    if (!isOwner && !hasPingRole) {
+      await interaction.reply({
+        content: "You don't have permission to use this command.",
+        flags: MessageFlags.Ephemeral
+      });
+      return;
+    }
+
+    await interaction.deferReply();
+
+    const username = interaction.options.getString("username");
+
+    const resolved = await getRobloxUserIdFromUsername(username);
+    if (!resolved) {
+      await interaction.editReply(`Could not find a Roblox user with the username \`${username}\`.`);
+      return;
+    }
+
+    if (trackedUsers.has(resolved.id)) {
+      await interaction.editReply(`Already tracking **${resolved.name}** (ID: \`${resolved.id}\`).`);
+      return;
+    }
+
+    const state = createUserState(resolved.id, resolved.name);
+
+    // Fetch initial presence to seed state
+    const presence = await getRobloxPresence(resolved.id);
+    if (presence) {
+      state.lastStatus = presence.userPresenceType;
+      if (state.lastStatus === 2) {
+        state.inGameSince = Date.now();
+        state.lastSessionLocation = presence.lastLocation || null;
+        state.lastGameLocation = presence.lastLocation || null;
+      }
+      const currentLabel = PRESENCE_LABELS[presence.userPresenceType] || "Unknown";
+      console.log(`[adduser] Added "${resolved.name}" (${resolved.id}) — initial presence: ${currentLabel}`);
+      trackedUsers.set(resolved.id, state);
+      await interaction.editReply(`Now tracking **${resolved.name}** (ID: \`${resolved.id}\`) — currently **${currentLabel}**.`);
+    } else {
+      trackedUsers.set(resolved.id, state);
+      console.log(`[adduser] Added "${resolved.name}" (${resolved.id}) — could not fetch initial presence`);
+      await interaction.editReply(`Now tracking **${resolved.name}** (ID: \`${resolved.id}\`) — could not fetch initial presence.`);
+    }
+  }
+
   if (interaction.commandName === "lastlogin") {
     await interaction.deferReply();
 
-    const presence = await getRobloxPresence(ROBLOX_USER_ID);
+    // Use primary tracked user
+    const primaryState = trackedUsers.values().next().value;
+    const primaryId = primaryState ? primaryState.id : PRIMARY_ROBLOX_USER_ID;
+
+    const presence = await getRobloxPresence(primaryId);
     if (!presence) {
       await interaction.editReply("Could not fetch Roblox presence right now.");
       return;
@@ -416,7 +537,11 @@ client.on("interactionCreate", async (interaction) => {
   if (interaction.commandName === "lastplayed") {
     await interaction.deferReply();
 
-    const presence = await getRobloxPresence(ROBLOX_USER_ID);
+    // Use primary tracked user
+    const primaryState = trackedUsers.values().next().value;
+    const primaryId = primaryState ? primaryState.id : PRIMARY_ROBLOX_USER_ID;
+
+    const presence = await getRobloxPresence(primaryId);
     if (!presence) {
       await interaction.editReply("Could not fetch Roblox presence right now.");
       return;
@@ -461,32 +586,27 @@ client.on("interactionCreate", async (interaction) => {
       return;
     }
 
-    // Update the tracked user
-    ROBLOX_USER_ID = resolved.id;
+    // Clear all tracked users and set the new primary user
+    trackedUsers.clear();
+    const newState = createUserState(resolved.id, resolved.name);
 
-    // Reset all state tracking variables
-    lastStatus = null;
-    inGameSince = null;
-    lastSessionDurationMs = null;
-    lastSessionLocation = null;
-    lastGameLocation = null;
-    lastOfflineTime = null;
-
-    console.log(`[setuser] Switched tracked user to "${resolved.name}" (${resolved.id})`);
+    console.log(`[setuser] Cleared tracked users. New primary: "${resolved.name}" (${resolved.id})`);
 
     // Fetch initial presence for the new user
-    const presence = await getRobloxPresence(ROBLOX_USER_ID);
+    const presence = await getRobloxPresence(resolved.id);
     if (presence) {
-      lastStatus = presence.userPresenceType;
-      if (lastStatus === 2) {
-        inGameSince = Date.now();
-        lastSessionLocation = presence.lastLocation || null;
-        lastGameLocation = presence.lastLocation || null;
+      newState.lastStatus = presence.userPresenceType;
+      if (newState.lastStatus === 2) {
+        newState.inGameSince = Date.now();
+        newState.lastSessionLocation = presence.lastLocation || null;
+        newState.lastGameLocation = presence.lastLocation || null;
       }
       const currentLabel = PRESENCE_LABELS[presence.userPresenceType] || "Unknown";
       console.log(`[setuser] Initial presence for "${resolved.name}": ${currentLabel}`);
+      trackedUsers.set(resolved.id, newState);
       await interaction.editReply(`Now tracking **${resolved.name}** (ID: \`${resolved.id}\`) — currently **${currentLabel}**.`);
     } else {
+      trackedUsers.set(resolved.id, newState);
       await interaction.editReply(`Now tracking **${resolved.name}** (ID: \`${resolved.id}\`) — could not fetch initial presence.`);
     }
   }
@@ -507,24 +627,27 @@ client.once("ready", async () => {
     console.error("Failed to fetch channel for command registration:", err);
   }
 
-  const initialPresence = await getRobloxPresence(ROBLOX_USER_ID);
+  // Initialize primary tracked user
+  const primaryState = createUserState(PRIMARY_ROBLOX_USER_ID, "JOHAAAA");
+  const initialPresence = await getRobloxPresence(PRIMARY_ROBLOX_USER_ID);
   if (initialPresence) {
-    lastStatus = initialPresence.userPresenceType;
-    console.log(`Initial status: ${lastStatus}`);
-    if (lastStatus === 2) {
-      inGameSince = Date.now();
-      lastSessionLocation = initialPresence.lastLocation || null;
+    primaryState.lastStatus = initialPresence.userPresenceType;
+    console.log(`Initial status for primary user: ${primaryState.lastStatus}`);
+    if (primaryState.lastStatus === 2) {
+      primaryState.inGameSince = Date.now();
+      primaryState.lastSessionLocation = initialPresence.lastLocation || null;
+      primaryState.lastGameLocation = initialPresence.lastLocation || null;
     }
   }
+  trackedUsers.set(PRIMARY_ROBLOX_USER_ID, primaryState);
 
   if (channel) {
     try {
-      const name = getRobloxName(ROBLOX_USER_ID);
       const currentLabel = initialPresence
         ? PRESENCE_LABELS[initialPresence.userPresenceType] || "Unknown"
         : "Unknown";
       await channel.send({
-        content: `Now watching **${name}** — currently **${currentLabel}**. You'll be pinged on online/offline changes.`,
+        content: `Now watching **${primaryState.name}** — currently **${currentLabel}**. You'll be pinged on online/offline changes.`,
         allowedMentions: { parse: [] }
       });
     } catch (err) {

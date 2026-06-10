@@ -438,8 +438,12 @@ client.on("interactionCreate", async (interaction) => {
   }
 
   if (interaction.commandName === "setuser") {
-    // Owner-only guard
-    if (interaction.user.id !== DISCORD_USER_ID) {
+    // Allow DISCORD_USER_ID or members with the "Joh pingger" role
+    const isOwner = interaction.user.id === DISCORD_USER_ID;
+    const pingRole = interaction.guild ? await findPingRole(interaction.guild) : null;
+    const hasPingRole = pingRole ? interaction.member?.roles?.cache?.has(pingRole.id) : false;
+
+    if (!isOwner && !hasPingRole) {
       await interaction.reply({
         content: "You don't have permission to use this command.",
         flags: MessageFlags.Ephemeral
